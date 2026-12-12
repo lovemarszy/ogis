@@ -2,6 +2,8 @@
 
 import { ImageResponse } from '@vercel/og';
 import { NextRequest } from 'next/server';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { fetchRemoteImageSource } from '@/app/lib/og-image';
 import { resolveOgSecurityConfig } from '@/app/lib/og-security';
 import { pixelTheme } from './themes/pixel';
@@ -10,6 +12,19 @@ import type { ThemeProps } from './themes/types';
 const themes = {
   pixel: pixelTheme,
 };
+
+// 默认背景直接从磁盘读：新版 satori 拒绝加载本机地址的图片，也省得服务回头请求自己。
+let defaultBackgroundPromise: Promise<string> | undefined;
+function loadDefaultBackground(): Promise<string> {
+  defaultBackgroundPromise ??= fs
+    .readFile(path.join(process.cwd(), 'public/default-bg.jpg'))
+    .then(data => `data:image/jpeg;base64,${data.toString('base64')}`)
+    .catch(error => {
+      defaultBackgroundPromise = undefined;
+      throw error;
+    });
+  return defaultBackgroundPromise;
+}
 
 const securityConfig = resolveOgSecurityConfig();
 const signatureSecret = securityConfig.signatureSecret;
@@ -111,9 +126,11 @@ export async function handleOgGet(request: NextRequest, routeKey: string): Promi
     return new Response('Missing required title or site parameter', { status: 400 });
   }
 
-  let backgroundImageSrc: ThemeProps['backgroundImageSrc'] = `${baseUrl}/default-bg.jpg`;
+  let backgroundImageSrc: ThemeProps['backgroundImageSrc'];
   const requestedImage = searchParams.get('image');
-  if (requestedImage) {
+  if (!requestedImage) {
+    backgroundImageSrc = await loadDefaultBackground();
+  } else {
     try {
       backgroundImageSrc = await fetchRemoteImageSource(requestedImage);
     } catch (error) {

@@ -15,16 +15,16 @@
     "node": ">=24.22.1 <25"
   },
   "dependencies": {
-    "@vercel/og": "^1.0.1",
-    "next": "^16.4.2",
-    "react": "^19.2.9",
-    "react-dom": "^19.2.9",
-    "sharp": "^0.35.5"
+    "@vercel/og": "^1.0.3",
+    "next": "^16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
-    "@types/node": "^24.13.3",
-    "@types/react": "^19.2.18",
-    "tsx": "^4.23.11",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.3",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   }
 }

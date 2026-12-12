@@ -8,7 +8,7 @@
     "start": "next start",
     "typegen": "next typegen",
     "typecheck": "npm run typegen && tsc --noEmit",
-    "test": "node --import tsx --test 'app/**/*.test.ts'",
+    "test": "node --import tsx --test 'app/**/*.test.ts' 'tests/**/*.test.ts' 'tests/**/*.test.tsx'",
     "check": "npm run typecheck && npm test && npm run build"
   },
   "engines": {

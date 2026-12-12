@@ -1,27 +1,26 @@
 // app/api/og/themes/pixel.tsx
+// Fork's own pixel look (the one the blog uses), kept on upstream's theme contract.
 import React from 'react';
-import fs from 'fs/promises';
-import path from 'path';
-import type { ThemeProps, ThemeFont, ThemeDefinition, ThemeContext } from './types';
+import { publicImage, readPublicFile } from './public-files';
+import type { ThemeProps, ThemeFont, ThemeDefinition } from './types';
 
-async function loadFonts(context: ThemeContext): Promise<ThemeFont[]> {
+async function loadFonts(): Promise<ThemeFont[]> {
   try {
-    const fontPath = path.join(process.cwd(), 'public/fonts/zpix.ttf');
-    const fontData = await fs.readFile(fontPath);
-    return [{ 
-      name: 'Zpix', 
-      data: fontData.buffer, 
-      style: 'normal', 
-      weight: 400 
-    }];
+    const data = await readPublicFile('fonts/zpix.ttf');
+    return [{ name: 'Zpix', data, style: 'normal', weight: 400 }];
   } catch (e) {
     console.error('Failed to load local font:', e);
     return [];
   }
 }
 
-function render(props: ThemeProps, context: ThemeContext): React.ReactElement {
-  const { title, site, excerpt, author, date, backgroundImageSrc, tag } = props;
+async function render(props: ThemeProps): Promise<React.ReactElement> {
+  const { site, author, date, imageSrc, tag } = props;
+  // The fork's handler used to cut title at 60 and excerpt at 80 before this
+  // theme saw them; keep that so the blog's cards render exactly as before.
+  const title = props.title.slice(0, 60);
+  const excerpt = props.excerpt.slice(0, 80);
+  const backgroundImageSrc = imageSrc ?? (await publicImage('default-bg.jpg'));
 
   // 复原：原始标题字号计算逻辑
   const displayTitle = title.length > 60 ? title.slice(0, 57) + '...' : title;
@@ -174,4 +173,6 @@ export const pixelTheme: ThemeDefinition = {
   loadFonts,
   render,
   fontFamily: '"Zpix", sans-serif',
+  // Zpix draws CJK itself, so no Noto subset is fetched.
+  coversCjk: () => true,
 };

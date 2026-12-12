@@ -1,59 +1,67 @@
 // app/api/og/handler.tsx
+// Request flow follows upstream bunizao/ogis (themes, server-side images, cache
+// policy). Fork additions: optional HMAC signature check, required title/site,
+// and dates shown as 2026.12.12.
 
 import { ImageResponse } from '@vercel/og';
 import { NextRequest } from 'next/server';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { fetchRemoteImageSource } from '@/app/lib/og-image';
+import { ogCacheControl } from '@/app/lib/og-cache-control';
+import { loadRemoteImage, reconstructImageUrl } from '@/app/lib/og-remote-image';
 import { resolveOgSecurityConfig } from '@/app/lib/og-security';
-import { pixelTheme } from './themes/pixel';
-import type { ThemeProps } from './themes/types';
-
-const themes = {
-  pixel: pixelTheme,
-};
-
-// 默认背景直接从磁盘读：新版 satori 拒绝加载本机地址的图片，也省得服务回头请求自己。
-let defaultBackgroundPromise: Promise<string> | undefined;
-function loadDefaultBackground(): Promise<string> {
-  defaultBackgroundPromise ??= fs
-    .readFile(path.join(process.cwd(), 'public/default-bg.jpg'))
-    .then(data => `data:image/jpeg;base64,${data.toString('base64')}`)
-    .catch(error => {
-      defaultBackgroundPromise = undefined;
-      throw error;
-    });
-  return defaultBackgroundPromise;
-}
+import { normalizeOgTheme } from '@/app/lib/og-themes';
+import { themes } from './themes';
+import { loadCjkFonts } from './themes/cjk-fonts';
 
 const securityConfig = resolveOgSecurityConfig();
 const signatureSecret = securityConfig.signatureSecret;
 const hasSignatureProtection = securityConfig.hasSignatureProtection;
 
-// --- 安全校验核心工具函数 (同步原项目算法) ---
+// Themes clamp text visually; these caps only bound the work one request can ask for.
+const MAX_LENGTH = {
+  title: 200,
+  site: 80,
+  excerpt: 300,
+  author: 80,
+  date: 40,
+  tag: 40,
+  reading: 40,
+} as const;
 
-function sanitizeText(text: string | null): string {
-  if (!text) return '';
+// Built from a string: SWC emits the line/paragraph separators of a regex
+// literal as raw characters, which webpack then fails to parse.
+const UNICODE_SPACES = new RegExp('[\\u2000-\\u200F\\u2028-\\u202F]', 'g');
+
+function sanitizeText(text: string): string {
   return text
-    .replace(/[⸺⸻—–-]+/g, ' — ')
+    .replace(/[⸺⸻—–]+|-{2,}/g, ' — ')
     .replace(/[""“”]/g, '"')
     .replace(/[''‘’]/g, "'")
     .replace(/…/g, '...')
-    .replace(/[\u2000-\u200F\u2028-\u202F]/g, ' ')
+    .replace(UNICODE_SPACES, ' ')
+    .replace(/ {2,}/g, ' ')
     .trim();
 }
 
-function readTextParam(
-  searchParams: URLSearchParams,
-  key: string,
-  maxLength: number
-): string {
-  return sanitizeText(searchParams.get(key)).slice(0, maxLength);
+function readText(searchParams: URLSearchParams, name: keyof typeof MAX_LENGTH): string {
+  const value = sanitizeText(searchParams.get(name) ?? '');
+  // Slice by code point so a cap never splits an emoji or surrogate pair.
+  return Array.from(value).slice(0, MAX_LENGTH[name]).join('');
 }
 
 function formatDate(date: string): string {
   return date.replace(/\s*[—-]\s*/g, '.');
 }
+
+function readAccent(value: string | null): string | null {
+  const hex = (value ?? '').trim().replace(/^#/, '');
+  if (/^[0-9a-f]{6}$/i.test(hex)) return `#${hex.toLowerCase()}`;
+  if (/^[0-9a-f]{3}$/i.test(hex)) {
+    return `#${hex.replace(/./g, digit => digit + digit).toLowerCase()}`;
+  }
+  return null;
+}
+
+// --- 签名校验 ---
 
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -78,10 +86,9 @@ function canonicalizeSearchParams(searchParams: URLSearchParams): string {
 
 async function signPayload(payload: string): Promise<string> {
   const encoder = new TextEncoder();
-  const keyData = encoder.encode(signatureSecret);
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    keyData,
+    encoder.encode(signatureSecret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
@@ -98,70 +105,81 @@ async function hasValidSignature(requestUrl: URL): Promise<boolean> {
   const providedSig = (requestUrl.searchParams.get('sig') ?? '').trim();
   if (!providedSig) return false;
 
-  const canonicalQuery = canonicalizeSearchParams(requestUrl.searchParams);
-  const payload = canonicalQuery || '__empty__';
-  const expectedSig = await signPayload(payload);
-
-  return constantTimeEqual(expectedSig, providedSig);
+  const payload = canonicalizeSearchParams(requestUrl.searchParams) || '__empty__';
+  return constantTimeEqual(await signPayload(payload), providedSig);
 }
 
 // --- 主处理函数 ---
 
 export async function handleOgGet(request: NextRequest, routeKey: string): Promise<Response> {
   const requestUrl = new URL(request.url);
-  
-  // 【真正的安全锁】：校验签名是否匹配私钥
+
   if (!(await hasValidSignature(requestUrl))) {
     return new Response('Invalid or Missing Signature', { status: 403 });
   }
 
   const { searchParams } = requestUrl;
-  const baseUrl = requestUrl.origin;
-  const themeContext = { searchParams, baseUrl };
-  const theme = themes.pixel;
+  const themeContext = { searchParams };
 
-  const title = readTextParam(searchParams, 'title', 60);
-  const site = readTextParam(searchParams, 'site', 80);
-  if (!title || !site) {
+  const themeName = normalizeOgTheme(searchParams.get('theme'));
+  const theme = themes[themeName];
+
+  const text = {
+    title: readText(searchParams, 'title'),
+    site: readText(searchParams, 'site'),
+    excerpt: readText(searchParams, 'excerpt'),
+    author: readText(searchParams, 'author'),
+    date: formatDate(readText(searchParams, 'date')),
+    tag: readText(searchParams, 'tag'),
+    readingTime: readText(searchParams, 'reading'),
+  };
+  if (!text.title || !text.site) {
     return new Response('Missing required title or site parameter', { status: 400 });
   }
 
-  let backgroundImageSrc: ThemeProps['backgroundImageSrc'];
-  const requestedImage = searchParams.get('image');
-  if (!requestedImage) {
-    backgroundImageSrc = await loadDefaultBackground();
-  } else {
-    try {
-      backgroundImageSrc = await fetchRemoteImageSource(requestedImage);
-    } catch (error) {
-      console.warn('Rejected remote OG background image:', error);
-      return new Response('Invalid or unavailable image URL', { status: 400 });
-    }
-  }
-
-  const props: ThemeProps = {
-    title,
-    site,
-    excerpt: readTextParam(searchParams, 'excerpt', 80),
-    author: readTextParam(searchParams, 'author', 60),
-    date: formatDate(readTextParam(searchParams, 'date', 32)),
-    tag: readTextParam(searchParams, 'tag', 40),
-    backgroundImageSrc,
-  };
-
   try {
-    const fonts = await theme.loadFonts(themeContext);
-    return new ImageResponse(
-      theme.render(props, themeContext),
-      {
-        width: 1200,
-        height: 630,
-        fonts: fonts.length > 0 ? fonts : undefined,
-        headers: {
-          'Cache-Control': 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800',
-        },
-      }
+    const [fonts, cjkFonts, background, icon, avatar] = await Promise.all([
+      theme.loadFonts(themeContext),
+      theme.coversCjk?.(themeContext) ? [] : loadCjkFonts(Object.values(text).join('')),
+      // An image that fails any check is dropped and the card renders without it.
+      loadRemoteImage(searchParams.has('image') ? reconstructImageUrl(searchParams) : null),
+      loadRemoteImage(searchParams.get('icon')),
+      loadRemoteImage(searchParams.get('avatar')),
+    ]);
+
+    const props = {
+      ...text,
+      accent: readAccent(searchParams.get('accent')),
+      imageSrc: background.dataUrl,
+      iconSrc: icon.dataUrl,
+      avatarSrc: avatar.dataUrl,
+    };
+
+    console.info(
+      'og.request',
+      JSON.stringify({
+        routeKey,
+        userAgent: request.headers.get('user-agent') || '',
+        theme: themeName,
+        title: props.title.slice(0, 80),
+        site: props.site.slice(0, 80),
+        imageHost: background.host,
+        imageRejection: searchParams.has('image') ? background.rejection : null,
+        iconRejection: searchParams.has('icon') ? icon.rejection : null,
+        avatarRejection: searchParams.has('avatar') ? avatar.rejection : null,
+        urlLength: request.url.length,
+      })
     );
+
+    return new ImageResponse(await theme.render(props, themeContext), {
+      width: 1200,
+      height: 630,
+      fonts: [...fonts, ...cjkFonts],
+      headers: {
+        // A transient image failure is cached for 5 minutes only; see og-cache-control.ts.
+        'Cache-Control': ogCacheControl(searchParams, [background, icon, avatar]),
+      },
+    });
   } catch (error) {
     console.error('OG Image generation failed:', error);
     return new Response('Internal Error', { status: 500 });
